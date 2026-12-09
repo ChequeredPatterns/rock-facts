@@ -1,24 +1,15 @@
 /**
  * Connecteam connector — which crew are booked on each job.
  *
- * ┌─────────────────────────────────────────────────────────────────────────┐
- * │ SPEC STATUS: NOT VERIFIED.                                              │
- * │                                                                         │
- * │ developer.connecteam.com was blocked by this build environment's        │
- * │ network policy. The paths below follow Connecteam's published Scheduler │
- * │ API shape as reported by search results, but are UNCONFIRMED.           │
- * │                                                                         │
- * │ Two things to confirm before trusting this connector:                   │
- * │  1. Timestamp units on shifts (seconds vs milliseconds vs ISO). The     │
- * │     `toIso` helper below guesses defensively, but guessing is not the   │
- * │     same as knowing.                                                    │
- * │  2. Plan gating. Connecteam's help centre says API access is Enterprise │
- * │     only; a third-party review says Expert tier. Confirm with           │
- * │     Connecteam BEFORE anyone pays to upgrade for this.                  │
- * └─────────────────────────────────────────────────────────────────────────┘
+ * SPEC STATUS: verified against the live API (December 2026).
+ *  - X-API-KEY header; shifts timestamps are epoch SECONDS.
+ *  - Shifts endpoint: at most 92 days per request, paged by `offset`.
+ *  - `notes` is an array. `statuses` holds per-person acceptance history.
+ *  - Open shifts stay "open" after someone claims them; `openSpots` says how
+ *    many places are still free.
  */
 
-import type { CrewAssignment } from '../domain';
+import { businessDayKey, type CrewAssignment } from '../domain';
 import { extractRef } from '../matcher';
 import type { PartialJob } from '../matcher';
 
@@ -36,15 +27,24 @@ export const API_SPEC = {
   readScope: 'schedule.read',
 } as const;
 
-interface ConnecteamShift {
+export interface ConnecteamShift {
   id?: string | number;
   shiftId?: string | number;
   title?: string;
   startTime?: number | string;
   endTime?: number | string;
   isOpenShift?: boolean;
+  /** Confirmed live: on open shifts, how many places are still unclaimed. */
+  openSpots?: number;
   status?: string;
-  locationData?: { address?: string; name?: string };
+  /** Confirmed live: one entry per status change, per assigned person. */
+  statuses?: {
+    status?: string;
+    assignedUserId?: string | number;
+    creationTime?: number;
+    updateTime?: number;
+  }[];
+  locationData?: { address?: string; name?: string; gps?: { address?: string } };
   jobId?: string;
   /**
    * Confirmed against the live API: this is an ARRAY, not the string the name
@@ -211,10 +211,171 @@ export function splitIntoWindows(
 }
 
 /**
- * Fetch shifts in a window and group them into one PartialJob per shift title
- * + date. Connecteam models individual shifts, not jobs, so several crew on
- * the same event arrive as separate shift records that we fold together.
+ * Shift statuses that mean the person is definitely working it.
+ *
+ * Confirmed against the live API: each shift carries a `statuses` history,
+ * one entry per change, keyed by `assignedUserId`. Values seen live are
+ * accepted, claimed, claim_requested, unclaim_requested, rejected and reset.
+ * Matched by exact value, never by substring: "unclaim_requested" contains
+ * "claim".
  */
+const CONFIRMED_STATUSES = new Set(['accepted', 'claimed']);
+
+/**
+ * Has this person confirmed this shift?
+ *
+ * Their LATEST status entry decides. A person with no entry at all was put on
+ * the shift directly by a manager, which in Connecteam is a booking in its own
+ * right, so that counts as confirmed. Anything else (a claim still awaiting a
+ * manager, an unclaim request, a rejection) is booked but not yet settled.
+ */
+export function crewConfirmed(shift: ConnecteamShift, userId: string): boolean {
+  const mine = (Array.isArray(shift.statuses) ? shift.statuses : []).filter(
+    (s) => s && String(s.assignedUserId ?? '') === userId,
+  );
+  if (mine.length === 0) return true;
+  const latest = mine.reduce((a, b) =>
+    (Number(b.updateTime ?? b.creationTime) || 0) >= (Number(a.updateTime ?? a.creationTime) || 0)
+      ? b
+      : a,
+  );
+  return CONFIRMED_STATUSES.has(String(latest.status ?? '').toLowerCase());
+}
+
+/**
+ * How many people this shift still needs.
+ *
+ * In Connecteam an "open shift" is one staff can claim. Once claimed it
+ * STAYS an open shift, with the person in `assignedUserIds` and `openSpots`
+ * at 0. Live data had 43 of 54 open shifts already filled this way. Treating
+ * every open shift as a gap (as this connector first did) hid most of the
+ * crew and reported shortfalls that did not exist.
+ */
+export function shiftGaps(shift: ConnecteamShift): number {
+  const assigned = Array.isArray(shift.assignedUserIds) ? shift.assignedUserIds.length : 0;
+  if (shift.isOpenShift) {
+    if (typeof shift.openSpots === 'number' && Number.isFinite(shift.openSpots)) {
+      return Math.max(0, shift.openSpots);
+    }
+    return assigned > 0 ? 0 : 1;
+  }
+  return assigned > 0 ? 0 : 1;
+}
+
+/**
+ * Fold individual shifts into one PartialJob per shift title per NZ day.
+ * Connecteam models shifts, not jobs, so several crew on the same event arrive
+ * as separate shift records.
+ */
+export function shiftsToPartials(
+  shifts: ConnecteamShift[],
+  userNames: Map<string, string> = new Map(),
+): PartialJob[] {
+  const groups = new Map<string, ConnecteamShift[]>();
+  for (const shift of shifts) {
+    const start = toIso(shift.startTime);
+    // Grouped by the business day. Grouping by the UTC date split morning NZ
+    // shifts from afternoon ones on the same event.
+    const dayKey = start ? businessDayKey(start) : 'undated';
+    const key = `${(asString(shift.title) ?? 'untitled').toLowerCase().trim()}|${dayKey}`;
+    const existing = groups.get(key);
+    if (existing) existing.push(shift);
+    else groups.set(key, [shift]);
+  }
+
+  const partials: PartialJob[] = [];
+  for (const [key, group] of groups) {
+    group.sort((a, b) => (toIso(a.startTime) ?? '').localeCompare(toIso(b.startTime) ?? ''));
+    const first = group[0];
+    const crew: CrewAssignment[] = [];
+    const seenCrew = new Set<string>();
+
+    for (const shift of group) {
+      const embedded = Array.isArray(shift.users) ? shift.users : [];
+      const people: { id: string; name?: string; status?: string }[] = embedded.length
+        ? embedded.map((u) => ({
+            id: String(u.userId ?? ''),
+            name: [u.firstName, u.lastName].filter(Boolean).join(' ') || undefined,
+            status: u.status,
+          }))
+        : (Array.isArray(shift.assignedUserIds) ? shift.assignedUserIds : []).map((id) => ({
+            id: String(id),
+          }));
+
+      for (const p of people) {
+        if (!p.id) continue;
+        // One person on two shifts of the same job (e.g. set-up and pack-down)
+        // is one crew member, not two.
+        if (seenCrew.has(p.id)) continue;
+        seenCrew.add(p.id);
+        crew.push({
+          id: p.id,
+          name: p.name ?? userNames.get(p.id) ?? `Crew ${p.id}`,
+          shiftStart: toIso(shift.startTime),
+          shiftEnd: toIso(shift.endTime),
+          confirmed: p.status
+            ? CONFIRMED_STATUSES.has(p.status.toLowerCase())
+            : crewConfirmed(shift, p.id),
+          source: 'connecteam',
+        });
+      }
+    }
+
+    const gaps = group.reduce((sum, s) => sum + shiftGaps(s), 0);
+    const starts = group.map((s) => toIso(s.startTime)).filter((v): v is string => !!v);
+    const ends = group.map((s) => toIso(s.endTime)).filter((v): v is string => !!v);
+
+    partials.push({
+      system: 'connecteam',
+      externalId: String(first.id ?? first.shiftId ?? key),
+      lastActivityAt: toIso(first.startTime),
+      ref:
+        extractRef(first.title) ??
+        group.map((s) => extractRef(notesText(s.notes))).find(Boolean) ??
+        undefined,
+      clientName:
+        (asString(first.title) ?? 'Untitled shift').replace(/\bRF[-\s]?\d{3,}\b/i, '').trim() ||
+        'Untitled shift',
+      eventStart: starts.sort()[0],
+      eventEnd: ends.sort().at(-1),
+      venue:
+        asString(first.locationData?.address) ??
+        asString(first.locationData?.gps?.address) ??
+        asString(first.locationData?.name),
+      crew: crew.length ? crew : undefined,
+      crewRequired: crew.length + gaps || undefined,
+    });
+  }
+
+  return partials;
+}
+
+/** Fetch every page of shifts in one window. The API pages by offset. */
+async function fetchShiftWindow(
+  schedulerId: string,
+  from: Date,
+  to: Date,
+): Promise<ConnecteamShift[]> {
+  const PAGE = 100;
+  const out: ConnecteamShift[] = [];
+  for (let offset = 0; offset < 5000; offset += PAGE) {
+    const page = await ctGet<{ data?: { shifts?: ConnecteamShift[] } }>(
+      API_SPEC.endpoints.shifts(schedulerId),
+      {
+        startTime: String(Math.floor(from.getTime() / 1000)),
+        endTime: String(Math.floor(to.getTime() / 1000)),
+        limit: String(PAGE),
+        offset: String(offset),
+      },
+    );
+    const shifts = Array.isArray(page?.data?.shifts) ? page.data.shifts : [];
+    out.push(...shifts);
+    if (shifts.length < PAGE) break;
+  }
+  return out;
+}
+
+/** Fetch shifts in a window and fold them into jobs. */
 export async function fetchConnecteamJobs(from: Date, to: Date): Promise<PartialJob[]> {
   const schedulerId = process.env.CONNECTEAM_SCHEDULER_ID;
   if (!schedulerId) {
@@ -222,15 +383,7 @@ export async function fetchConnecteamJobs(from: Date, to: Date): Promise<Partial
   }
 
   const [shiftChunks, userPayload] = await Promise.all([
-    Promise.all(
-      splitIntoWindows(from, to).map((w) =>
-        ctGet<{ data?: { shifts?: ConnecteamShift[] } }>(API_SPEC.endpoints.shifts(schedulerId), {
-          startTime: String(Math.floor(w.from.getTime() / 1000)),
-          endTime: String(Math.floor(w.to.getTime() / 1000)),
-          limit: '500',
-        }),
-      ),
-    ),
+    Promise.all(splitIntoWindows(from, to).map((w) => fetchShiftWindow(schedulerId, w.from, w.to))),
     ctGet<{ data?: { users?: ConnecteamUser[] } }>(API_SPEC.endpoints.users, {
       limit: '500',
     }).catch(() => ({ data: { users: [] as ConnecteamUser[] } })),
@@ -246,7 +399,7 @@ export async function fetchConnecteamJobs(from: Date, to: Date): Promise<Partial
   const seen = new Set<string>();
   const shifts: ConnecteamShift[] = [];
   for (const chunk of shiftChunks) {
-    for (const s of chunk?.data?.shifts ?? []) {
+    for (const s of chunk) {
       const id = String(s.id ?? s.shiftId ?? `${s.title}|${s.startTime}|${s.endTime}`);
       if (seen.has(id)) continue;
       seen.add(id);
@@ -254,76 +407,5 @@ export async function fetchConnecteamJobs(from: Date, to: Date): Promise<Partial
     }
   }
 
-  // Group shifts that belong to the same job: same title, same calendar day.
-  const groups = new Map<string, { shifts: ConnecteamShift[]; start?: string }>();
-  for (const shift of shifts) {
-    const start = toIso(shift.startTime);
-    const dayKey = start ? start.slice(0, 10) : 'undated';
-    const key = `${(shift.title ?? 'untitled').toLowerCase().trim()}|${dayKey}`;
-    const existing = groups.get(key);
-    if (existing) existing.shifts.push(shift);
-    else groups.set(key, { shifts: [shift], start });
-  }
-
-  const partials: PartialJob[] = [];
-  for (const [key, group] of groups) {
-    const first = group.shifts[0];
-    const crew: CrewAssignment[] = [];
-
-    for (const shift of group.shifts) {
-      // Open (unassigned) shifts are a staffing gap, not a crew member.
-      if (shift.isOpenShift) continue;
-
-      const ids = shift.assignedUserIds?.map(String) ?? [];
-      const embedded = shift.users ?? [];
-
-      if (embedded.length > 0) {
-        for (const u of embedded) {
-          const id = String(u.userId ?? '');
-          crew.push({
-            id,
-            name:
-              [u.firstName, u.lastName].filter(Boolean).join(' ') || userNames.get(id) || id,
-            shiftStart: toIso(shift.startTime),
-            shiftEnd: toIso(shift.endTime),
-            confirmed: (u.status ?? '').toLowerCase() === 'accepted',
-            source: 'connecteam',
-          });
-        }
-      } else {
-        for (const id of ids) {
-          crew.push({
-            id,
-            name: userNames.get(id) ?? `Crew ${id}`,
-            shiftStart: toIso(shift.startTime),
-            shiftEnd: toIso(shift.endTime),
-            // Without per-user status we treat an assignment as confirmed;
-            // an assigned shift in Connecteam is a real booking.
-            confirmed: true,
-            source: 'connecteam',
-          });
-        }
-      }
-    }
-
-    // Open shifts tell us the job needs more people than are currently on it.
-    const openCount = group.shifts.filter((s) => s.isOpenShift).length;
-
-    partials.push({
-      system: 'connecteam',
-      externalId: String(first.id ?? first.shiftId ?? key),
-      lastActivityAt: toIso(first.startTime),
-      ref: extractRef(first.title) ?? extractRef(notesText(first.notes)),
-      clientName:
-        (asString(first.title) ?? 'Untitled shift').replace(/\bRF[-\s]?\d{3,}\b/i, '').trim() ||
-        'Untitled shift',
-      eventStart: toIso(first.startTime),
-      eventEnd: toIso(group.shifts[group.shifts.length - 1]?.endTime ?? first.endTime),
-      venue: first.locationData?.address ?? first.locationData?.name,
-      crew: crew.length ? crew : undefined,
-      crewRequired: crew.length + openCount || undefined,
-    });
-  }
-
-  return partials;
+  return shiftsToPartials(shifts, userNames);
 }

@@ -49,28 +49,28 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link
-          href="https://fonts.googleapis.com/css2?family=Anton&family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap"
+          href="https://fonts.googleapis.com/css2?family=Anton&family=Archivo:wdth,wght@62..125,300..800&family=JetBrains+Mono:wght@500&display=swap"
           rel="stylesheet"
         />
-        <meta name="theme-color" content="#04060d" />
+        <meta name="theme-color" content="#e7e5df" />
       </head>
       <body>
         <div className="shell">
           <header className="topbar">
-            <div className="brand">
-              <Wordmark size={17} />
-              <div className="brand-divider" />
-              <div>
-                <div className="brand-sub">Central</div>
-                <div className="brand-date">{today}</div>
-              </div>
+            <a className="brand" href="/" aria-label="The Rock Factory Central, this week">
+              <Wordmark size={15} />
+            </a>
+
+            <div className="brand-mid">
+              <span className="brand-sub">Central</span>
+              <span className="brand-date">{today}</span>
             </div>
 
             {signedIn ? (
               <nav className="nav">
-                <a href="/">Timeline</a>
+                <a href="/">Week</a>
                 <a href="/actions">
-                  Action
+                  Actions
                   {urgentCount > 0 ? <span className="count">{urgentCount}</span> : null}
                 </a>
                 <a href="/setup">Setup</a>
@@ -80,10 +80,12 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                   </a>
                 ) : null}
               </nav>
-            ) : null}
+            ) : (
+              <span />
+            )}
           </header>
 
-          {children}
+          <main className="main">{children}</main>
         </div>
       </body>
     </html>

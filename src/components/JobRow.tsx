@@ -2,7 +2,6 @@ import {
   confirmedCrewCount,
   crewShortfall,
   eventTimeParts,
-  formatMoney,
   JOB_STATUS_LABELS,
   SYSTEM_LABELS,
   type Job,
@@ -38,9 +37,9 @@ function statusChipClass(job: Job): string {
 }
 
 /**
- * One job on the timeline. Shows at a glance: when, who, what it's worth,
- * where it sits in the pipeline, who's crewed, and which systems know about
- * it — the last being the thing no single existing tool can tell you.
+ * One job's details. Shows at a glance: when, who, where it sits in the
+ * pipeline, who's crewed, and which systems know about it — the last being
+ * the thing no single existing tool can tell you.
  */
 export function JobRow({ job }: { job: Job }) {
   const shortfall = crewShortfall(job);
@@ -93,8 +92,6 @@ export function JobRow({ job }: { job: Job }) {
       </div>
 
       <div className="job-side">
-        <span className="money">{formatMoney(job.quoteTotal)}</span>
-
         {job.crew.length > 0 ? (
           <div className="crew-list">
             {job.crew.map((c) => (

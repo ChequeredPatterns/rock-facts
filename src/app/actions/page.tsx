@@ -10,7 +10,6 @@ import { getDashboard } from '@/lib/data';
 import { countBySeverity, type ActionItem, type Severity } from '@/lib/actions';
 import {
   daysUntilEvent,
-  formatMoney,
   SYSTEM_LABELS,
   sourceUrl,
   type Job,
@@ -43,9 +42,6 @@ function ActionCard({ item, now }: { item: ActionItem; now: Date }) {
           {SEVERITY_LABEL[item.severity]}
         </span>
         <span className="chip ghost">{whenLabel(item.job, now)}</span>
-        {item.job.quoteTotal ? (
-          <span className="chip ghost">{formatMoney(item.job.quoteTotal)}</span>
-        ) : null}
       </div>
 
       <p>{item.detail}</p>

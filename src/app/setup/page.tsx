@@ -182,7 +182,7 @@ export default async function SetupPage() {
           no clue why. Show the two missing values and the exact redirect URI,
           built from the live site address so it cannot be mistyped. --- */}
       {stage === 'no-credentials' ? (
-        <section className="system" style={{ borderColor: 'rgba(61,219,245,.4)' }}>
+        <section className="system">
           <div className="system-head">
             <h2>Connect Google</h2>
             <span className="chip soon">Two values needed first</span>
@@ -226,7 +226,7 @@ export default async function SetupPage() {
 
       {/* --- Google sign-in, the one step that needs the account owner --- */}
       {stage === 'ready-to-connect' ? (
-        <section className="system" style={{ borderColor: 'rgba(61,219,245,.4)' }}>
+        <section className="system">
           <div className="system-head">
             <h2>Connect Google</h2>
             <span className="chip accent">Ready</span>

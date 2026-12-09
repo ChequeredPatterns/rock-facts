@@ -55,7 +55,7 @@ export const SYSTEMS: SystemConfig[] = [
     requiredEnv: ['CONNECTEAM_API_KEY', 'CONNECTEAM_SCHEDULER_ID'],
     setupHint:
       'The account owner creates a key under General Settings → API keys. Note that Connecteam gates API access to its higher plans.',
-    specVerified: false,
+    specVerified: true,
   },
   {
     id: 'onrent',
