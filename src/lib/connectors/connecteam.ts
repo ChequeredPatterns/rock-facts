@@ -13,19 +13,142 @@ import { businessDayKey, type CrewAssignment } from '../domain';
 import { extractRef } from '../matcher';
 import type { PartialJob } from '../matcher';
 
-/** ⚠ UNVERIFIED — confirm against Connecteam's Scheduler API docs. */
 export const API_SPEC = {
   baseUrl: 'https://api.connecteam.com',
-  /** Reported as an API-key header. Confirm the exact header name. */
-  auth: (apiKey: string) => ({ 'X-API-KEY': apiKey }),
+  /** OAuth 2.0 client-credentials token endpoint (HTTP Basic: id + secret). */
+  tokenPath: '/oauth/v1/token',
   endpoints: {
     schedulers: '/scheduler/v1/schedulers',
     shifts: (schedulerId: string) => `/scheduler/v1/schedulers/${schedulerId}/shifts`,
     users: '/users/v1/users',
   },
-  /** Scope required for read access. */
-  readScope: 'schedule.read',
 } as const;
+
+// ---------------------------------------------------------------------------
+// Authentication
+//
+// Two ways in, both Connecteam's own:
+//  - OAuth 2.0 client credentials (CONNECTEAM_CLIENT_ID + _SECRET). Preferred:
+//    API keys were moved to a higher plan in December 2026 and the existing
+//    key was disabled. The app is created in Connecteam under Integration
+//    Center → OAuth 2.0; tokens last about a day and are fetched as needed.
+//  - A legacy API key (CONNECTEAM_API_KEY), sent as X-API-KEY.
+// When both are set, OAuth wins.
+// ---------------------------------------------------------------------------
+
+function env(name: string): string | undefined {
+  const v = process.env[name]?.trim();
+  return v ? v : undefined;
+}
+
+function oauthCredentials(): { id: string; secret: string } | null {
+  const id = env('CONNECTEAM_CLIENT_ID');
+  const secret = env('CONNECTEAM_CLIENT_SECRET');
+  return id && secret ? { id, secret } : null;
+}
+
+/** Whether any Connecteam credential is set, OAuth or API key. */
+export function hasConnecteamCredentials(): boolean {
+  return oauthCredentials() !== null || env('CONNECTEAM_API_KEY') !== undefined;
+}
+
+interface CachedToken {
+  /** Which credentials it belongs to, so a changed secret is never served a stale token. */
+  owner: string;
+  token: string;
+  expiresAt: number;
+}
+
+let cachedToken: CachedToken | null = null;
+let pendingToken: Promise<CachedToken> | null = null;
+
+/** Renew this long before the stated expiry, so a request never races it. */
+const TOKEN_MARGIN_MS = 5 * 60_000;
+
+/** Connecteam's own explanation, when it gives one, is the useful part. */
+function vendorDetail(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    for (const key of ['detail', 'message', 'error_description', 'error']) {
+      const v = parsed[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+  } catch {
+    // Not JSON; fall through to the raw text.
+  }
+  return body.trim().slice(0, 200);
+}
+
+async function fetchToken(creds: { id: string; secret: string }): Promise<CachedToken> {
+  const res = await fetch(`${API_SPEC.baseUrl}${API_SPEC.tokenPath}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${Buffer.from(`${creds.id}:${creds.secret}`).toString('base64')}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    },
+    body: new URLSearchParams({ grant_type: 'client_credentials' }).toString(),
+  });
+  const body = await res.text().catch(() => '');
+  if (!res.ok) {
+    const why = vendorDetail(body);
+    throw new Error(
+      `Connecteam refused the OAuth client ID and secret (${res.status}${why ? `: ${why}` : ''}). ` +
+        'Check both were copied in full from Integration Center → OAuth 2.0.',
+    );
+  }
+  let parsed: { access_token?: unknown; expires_in?: unknown } = {};
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    // handled below
+  }
+  if (typeof parsed.access_token !== 'string' || !parsed.access_token) {
+    throw new Error('Connecteam answered the token request without a token.');
+  }
+  const seconds =
+    typeof parsed.expires_in === 'number' && parsed.expires_in > 0 ? parsed.expires_in : 3600;
+  return {
+    owner: creds.id,
+    token: parsed.access_token,
+    expiresAt: Date.now() + seconds * 1000,
+  };
+}
+
+/** A valid access token, fetched once and shared by concurrent requests. */
+async function accessToken(creds: { id: string; secret: string }): Promise<string> {
+  if (
+    cachedToken &&
+    cachedToken.owner === creds.id &&
+    cachedToken.expiresAt - TOKEN_MARGIN_MS > Date.now()
+  ) {
+    return cachedToken.token;
+  }
+  if (!pendingToken) {
+    pendingToken = fetchToken(creds)
+      .then((t) => (cachedToken = t))
+      .finally(() => {
+        pendingToken = null;
+      });
+  }
+  return (await pendingToken).token;
+}
+
+async function authHeaders(): Promise<Record<string, string>> {
+  const creds = oauthCredentials();
+  if (creds) return { Authorization: `Bearer ${await accessToken(creds)}` };
+  const apiKey = env('CONNECTEAM_API_KEY');
+  if (apiKey) return { 'X-API-KEY': apiKey };
+  throw new Error(
+    'Connecteam is not configured: add CONNECTEAM_CLIENT_ID and CONNECTEAM_CLIENT_SECRET.',
+  );
+}
+
+/** For tests: forget any cached token. */
+export function resetConnecteamTokenCache(): void {
+  cachedToken = null;
+  pendingToken = null;
+}
 
 export interface ConnecteamShift {
   id?: string | number;
@@ -82,17 +205,26 @@ function toIso(value: number | string | undefined): string | undefined {
 }
 
 async function ctGet<T>(path: string, params?: Record<string, string>): Promise<T> {
-  const apiKey = process.env.CONNECTEAM_API_KEY;
-  if (!apiKey) throw new Error('Connecteam is not configured: CONNECTEAM_API_KEY is missing.');
-
   const qs = params ? `?${new URLSearchParams(params)}` : '';
-  const res = await fetch(`${API_SPEC.baseUrl}${path}${qs}`, {
-    headers: { ...API_SPEC.auth(apiKey), Accept: 'application/json' },
-  });
+  const url = `${API_SPEC.baseUrl}${path}${qs}`;
+  const send = async () =>
+    fetch(url, { headers: { ...(await authHeaders()), Accept: 'application/json' } });
+
+  let res = await send();
+  // A token can be revoked before its stated expiry. Fetch a fresh one once.
+  if (res.status === 401 && oauthCredentials()) {
+    cachedToken = null;
+    res = await send();
+  }
 
   if (res.status === 401 || res.status === 403) {
+    const why = vendorDetail(await res.text().catch(() => ''));
+    const how = oauthCredentials() ? 'OAuth app' : 'API key';
     throw new Error(
-      'Connecteam rejected the API key. Confirm the key is valid and that your Connecteam plan includes API access.',
+      `Connecteam rejected the ${how}${why ? ` ("${why}")` : ''}. ` +
+        (how === 'OAuth app'
+          ? 'Check the app still exists in Integration Center → OAuth 2.0 and has read access to the schedule and users.'
+          : 'API keys now need a higher Connecteam plan; use an OAuth 2.0 app instead.'),
     );
   }
   if (!res.ok) {

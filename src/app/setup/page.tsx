@@ -20,6 +20,7 @@ import { SYSTEMS, isConfigured, missingEnv } from '@/lib/config';
 import { SYSTEM_LABELS } from '@/lib/domain';
 import { listCalendars, type CalendarSummary } from '@/lib/connectors/google';
 import {
+  hasConnecteamCredentials,
   listConnecteamSchedulers,
   type SchedulerSummary,
 } from '@/lib/connectors/connecteam';
@@ -60,7 +61,7 @@ export default async function SetupPage() {
   // otherwise the only way to find the ID is a terminal script.
   let schedulers: SchedulerSummary[] | null = null;
   let schedulerError: string | null = null;
-  if (process.env.CONNECTEAM_API_KEY?.trim()) {
+  if (hasConnecteamCredentials()) {
     try {
       schedulers = await listConnecteamSchedulers();
     } catch (err) {

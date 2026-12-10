@@ -230,9 +230,19 @@ Two mappings are judgement calls worth knowing about:
 
 ## Part 3 — Connecteam (2 minutes, needs an owner account)
 
-1. Sign in to Connecteam as the **owner** account.
-2. **General Settings** → **API keys** tab → create a key.
-3. Copy it. That is `CONNECTEAM_API_KEY`. Add it on Netlify and trigger a deploy.
+1. Sign in to Connecteam as the **owner** account, on a computer.
+2. **Settings** → **Integration Center** → **OAuth 2.0** → create an app.
+   Name it `Rock Factory Central` and tick only the **read** permissions for
+   the **schedule / shifts** and **users**.
+3. Copy the **Client ID** and **Client secret**. The secret is shown only once,
+   so keep the page open until both are saved.
+4. On Netlify, add them as `CONNECTEAM_CLIENT_ID` and
+   `CONNECTEAM_CLIENT_SECRET`, then trigger a deploy.
+
+> Older accounts may have an **API key** instead (`CONNECTEAM_API_KEY`). In
+> December 2026 Connecteam moved API keys to a higher plan and disabled
+> existing ones; the OAuth app above is the way in on the cheaper plans. If both
+> are set, the OAuth app is used.
 
 ### Then pick the scheduler
 
@@ -240,7 +250,7 @@ Connecteam needs a second value, `CONNECTEAM_SCHEDULER_ID`, which says *which*
 schedule holds your crew shifts. **Connecteam does not show this ID anywhere in
 its own screens**, so don't go hunting for it.
 
-Once the API key above is saved and deployed, go to `/setup` in Rock Factory
+Once the credentials above are saved and deployed, go to `/setup` in Rock Factory
 Central. It lists every scheduler on the account with its ID, the same way it
 lists your calendars. Copy the one holding crew shifts into
 `CONNECTEAM_SCHEDULER_ID` — just one, not a comma-separated list — and trigger
@@ -249,9 +259,10 @@ a deploy.
 > If you'd rather not wait for a deploy, `npm run verify:connecteam` prints the
 > same list from a terminal. The Setup page exists so you never have to.
 
-> ⚠️ Connecteam restricts API access to its higher-priced plans. If the **API
-> keys** tab isn't there, that is the reason — and Rock Factory Central works
-> fine without it, showing crew from the per-person Google Calendars instead.
+> ⚠️ If neither **OAuth 2.0** nor **API keys** appears in the Integration
+> Center, your Connecteam plan doesn't include API access. Rock Factory
+> Central still works without it, showing crew from the per-person Google
+> Calendars instead.
 
 ---
 

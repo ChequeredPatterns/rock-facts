@@ -229,6 +229,8 @@ export function holdsRealData(): boolean {
     'GOOGLE_REFRESH_TOKEN',
     'STREAK_API_KEY',
     'CONNECTEAM_API_KEY',
+    // OAuth alone reads the same crew data, so it must lock the site too.
+    'CONNECTEAM_CLIENT_SECRET',
     'ONRENT_API_KEY',
   ].some((k) => Boolean(process.env[k]?.trim()));
 }

@@ -14,6 +14,11 @@ export interface SystemConfig {
   label: string;
   /** Env vars this system needs before it can be used. */
   requiredEnv: string[];
+  /**
+   * Interchangeable credential sets: one of these must be complete as well.
+   * The first is the one recommended to people setting it up.
+   */
+  credentialSets?: string[][];
   /** Plain-English note shown on the setup page when not configured. */
   setupHint: string;
   /**
@@ -52,9 +57,13 @@ export const SYSTEMS: SystemConfig[] = [
   {
     id: 'connecteam',
     label: 'Connecteam',
-    requiredEnv: ['CONNECTEAM_API_KEY', 'CONNECTEAM_SCHEDULER_ID'],
+    requiredEnv: ['CONNECTEAM_SCHEDULER_ID'],
+    credentialSets: [
+      ['CONNECTEAM_CLIENT_ID', 'CONNECTEAM_CLIENT_SECRET'],
+      ['CONNECTEAM_API_KEY'],
+    ],
     setupHint:
-      'The account owner creates a key under General Settings → API keys. Note that Connecteam gates API access to its higher plans.',
+      'The account owner creates an app under Settings → Integration Center → OAuth 2.0 with read access to the schedule and users, then copies its Client ID and Client secret. (Older accounts may use an API key instead.)',
     specVerified: true,
   },
   {
@@ -67,19 +76,31 @@ export const SYSTEMS: SystemConfig[] = [
   },
 ];
 
+function isSet(key: string): boolean {
+  const v = process.env[key];
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
 export function isConfigured(system: SystemId): boolean {
   const cfg = SYSTEMS.find((s) => s.id === system);
   if (!cfg) return false;
-  return cfg.requiredEnv.every((key) => {
-    const v = process.env[key];
-    return typeof v === 'string' && v.trim().length > 0;
-  });
+  const sets = cfg.credentialSets;
+  return (
+    cfg.requiredEnv.every(isSet) &&
+    (!sets || sets.length === 0 || sets.some((set) => set.every(isSet)))
+  );
 }
 
 export function missingEnv(system: SystemId): string[] {
   const cfg = SYSTEMS.find((s) => s.id === system);
   if (!cfg) return [];
-  return cfg.requiredEnv.filter((key) => !process.env[key]?.trim());
+  const missing = cfg.requiredEnv.filter((key) => !isSet(key));
+  const sets = cfg.credentialSets;
+  if (sets?.length && !sets.some((set) => set.every(isSet))) {
+    // Point people at the recommended set, not every alternative at once.
+    missing.push(...sets[0].filter((key) => !isSet(key)));
+  }
+  return missing;
 }
 
 /** True when no system at all is connected, so the UI can offer sample data. */

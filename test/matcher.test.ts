@@ -475,6 +475,8 @@ const NO_CREDS = {
   GOOGLE_REFRESH_TOKEN: undefined,
   STREAK_API_KEY: undefined,
   CONNECTEAM_API_KEY: undefined,
+  CONNECTEAM_CLIENT_ID: undefined,
+  CONNECTEAM_CLIENT_SECRET: undefined,
   ONRENT_API_KEY: undefined,
   GOOGLE_CLIENT_ID: undefined,
   GOOGLE_CLIENT_SECRET: undefined,
@@ -529,6 +531,16 @@ test('one connector key is enough to turn the gate on', () => {
     // Sign-in is not configured, so it must lock rather than open.
     assert.equal(gateMode(), 'locked');
   });
+});
+
+test('Connecteam OAuth credentials alone also turn the gate on', () => {
+  withEnv({ ...NO_CREDS, CONNECTEAM_CLIENT_ID: 'id', CONNECTEAM_CLIENT_SECRET: 's' }, () => {
+    assert.equal(gateMode(), 'locked');
+  });
+  withEnv(
+    { ...NO_CREDS, CONNECTEAM_CLIENT_SECRET: 's', SITE_PASSWORD: 'Tr0mbone-Str4w' },
+    () => assert.equal(gateMode(), 'enforced'),
+  );
 });
 
 test('with data and a working sign-in, the gate enforces', () => {
